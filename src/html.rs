@@ -577,7 +577,8 @@ fn raw_text_of(node: &std::rc::Rc<htmd::Node>) -> String {
 static HEADING_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?is)<h[1-6]\b([^>]*)>(.*?)</h[1-6]>"#).unwrap());
 static ID_ATTR_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"(?is)\bid\s*=\s*"([^"]*)"|\bid\s*=\s*'([^']*)'"#).unwrap());
+    // `\sid` rather than `\bid`, which would also match Cloud's `local-id`.
+    Lazy::new(|| Regex::new(r#"(?is)\sid\s*=\s*"([^"]*)"|\sid\s*=\s*'([^']*)'"#).unwrap());
 static ANCHOR_HREF_DOUBLE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r##"(?is)<a\b([^>]*?)\bhref\s*=\s*"(#[^"]*)"([^>]*)>"##).unwrap());
 static ANCHOR_HREF_SINGLE_RE: Lazy<Regex> =
@@ -1115,6 +1116,13 @@ mod tests {
         let md = td("<h1>Title</h1><h2>Sub</h2>");
         assert!(md.contains("# Title"));
         assert!(md.contains("## Sub"));
+    }
+
+    #[test]
+    fn toc_links_use_the_heading_id_and_not_the_local_id() {
+        let html = r##"<ul><li><a href="#Page-FirstSteps">First Steps</a></li></ul><h2 local-id="de0f81d3" id="Page-FirstSteps">First Steps</h2>"##;
+        let md = td(html);
+        assert!(md.contains("[First Steps](#first-steps)"), "{md}");
     }
 
     #[test]

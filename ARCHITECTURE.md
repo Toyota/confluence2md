@@ -82,22 +82,23 @@ confluence2md is a single Rust crate that exposes one binary (`confluence2md`) a
 
 ### 3.2. `confluence` — REST Client and Image Rewriter
 
-- **Responsibility:** Talk to the Confluence REST API v1 and download regular binary assets referenced by the page HTML. draw.io and PlantUML assets are resolved by their dedicated modules first.
+- **Responsibility:** Talk to the Confluence REST API (v2 on Cloud, v1 on Data Center) and download regular binary assets referenced by the page HTML. draw.io and PlantUML assets are resolved by their dedicated modules first.
 - **Key types:** `EnvConfig`, `PageResult`, `Attachment`, `AttachmentMaps`, `DownloadBinaryOptions`, `DownloadAttachmentOptions`, `DownloadImagesOptions`.
 - **Key functions:**
     - `build_http_client` — `reqwest` client backed by `rustls`. Trust anchors come from both the bundled Mozilla WebPKI root set (`rustls-tls-webpki-roots`) and the host OS certificate store (`rustls-tls-native-roots`); the two sets are merged so corporate / internal CAs trusted by the host work without configuration, and minimal container images without a system CA bundle still work via the bundled roots.
     - `get_required_env` — reads the personal access token from `CONFLUENCE2MD_PERSONAL_ACCESS_TOKEN`.
     - `resolve_page_id_from_url` — first resolves any `/x/<key>` short link and the `tinyurl.action?urlIdentifier=...` hop it redirects through (no auto-redirect; each `Location` must be HTTPS, userinfo-free, and same-origin before it's trusted, bounded by `MAX_REDIRECT_HOPS`), then supports `pageId`, `/spaces/.../pages/<id>/`, `/display/<space>/<title>`, and `spaceKey`+`title` URL formats on the resolved URL.
-    - `fetch_confluence_page` — fetches the page with `body.export_view` and `body.storage` expansions.
-    - `list_attachments`, `build_attachment_maps` — paginated attachment listing keyed by title and by media ID.
-    - `download_images_and_rewrite_html` — replaces regular `<img src>` values with local relative paths under the assets directory, skipping PlantUML endpoints and assets already rewritten to local paths.
+    - `v1_or_v2` — picks the REST API version for every content request. `*.atlassian.net` hosts use v2, because Atlassian removed the v1 content endpoints from Cloud; every other host uses v1 and switches to v2 on `410 Gone`, which covers Cloud sites on a custom domain.
+    - `fetch_confluence_page` — fetches the `export_view` and `storage` bodies: one v1 request with expansions, or one v2 request per body format merged into the same shape. On v2, IDs that are not pages are looked up as blog posts.
+    - `list_attachments`, `build_attachment_maps` — attachment listing keyed by title. v2 results are paginated; next-page links are followed only on the same origin, since the requests carry credentials.
+    - `download_images_and_rewrite_html` — replaces regular `<img src>` values with local relative paths under the assets directory, skipping PlantUML endpoints and assets already rewritten to local paths. On Cloud, attachment images are downloaded through the REST API link listed with the attachment, because the `/download/attachments/...` URLs in page HTML do not accept API tokens; images owned by other pages (included content) are looked up in those pages' attachment lists. Other sites use the URL in the page and fall back to the API link.
 
 ### 3.3. `drawio` — draw.io Diagram Resolution
 
 - **Responsibility:** Detect draw.io diagrams from both Confluence storage macros and rendered export-view `<img class="drawio-diagram-image">` tags, download their PNG renders and raw XML, embed the XML into the PNG as a `tEXt` chunk so the file remains editable in the draw.io VS Code extension, and rewrite the HTML to point at the local `.drawio.png` files. Raw `.drawio` files are retained only when dump-state output is enabled.
 - **Key types:** `DrawioDiagramRef`, `ResolveDrawioOptions`, `FallbackDiagram`, `RewrittenHtml`.
 - **Key functions:** `extract_drawio_diagrams`, `extract_drawio_diagram_names`, `replace_drawio_script_blocks_with_imgs`, `replace_drawio_img_srcs`, `filter_mxfile_to_aspect_hash`, `embed_drawio_xml_in_png`, `append_fallback_diagrams_section`, `resolve_drawio_diagrams` (top-level entry).
-- **Notable detail:** multi-page diagrams are disambiguated by an `aspectHash` suffix; the raw `.drawio` XML is parsed with `quick-xml` and filtered down to the matching `<diagram>` via `filter_mxfile_to_aspect_hash`, while the unfiltered XML is retained (when dump-state is enabled) once per unique file name. Rendered draw.io images inside included content such as Table Excerpt Include are converted into the same internal asset-source model as native page draw.io macros, so external-page attachments use the same download, XML embedding, save, and rewrite path.
+- **Notable detail:** multi-page diagrams are disambiguated by an `aspectHash` suffix; the raw `.drawio` XML is parsed with `quick-xml` and filtered down to the matching `<diagram>` via `filter_mxfile_to_aspect_hash`, while the unfiltered XML is retained (when dump-state is enabled) once per unique file name. Rendered draw.io images inside included content such as Table Excerpt Include are converted into the same internal asset-source model as native page draw.io macros, so external-page attachments use the same download, XML embedding, save, and rewrite path. Confluence Cloud renders draw.io macros as ordinary attachment images without the `drawio-diagram-image` class; `replace_drawio_attachment_srcs` matches those by page ID and file name.
 - **Cross-module note:** `append_fallback_diagrams_section` lives in this module but is also used by `plantuml::resolve_plantuml_fallbacks` (fallback path only) to append image-only PlantUML fallbacks at the bottom of the HTML.
 
 ### 3.4. `plantuml` — PlantUML Resolution
@@ -164,13 +165,13 @@ sequenceDiagram
             Conf->>Conf: validate HTTPS, no userinfo, same origin
         end
     end
-    Conf->>API: GET /rest/api/content?...
+    Conf->>API: GET page by space and title (v1 or v2)
     API-->>Conf: page id
     CLI->>Conf: fetch_confluence_page(id)
-    Conf->>API: GET /content/{id}?expand=body.storage,body.export_view
+    Conf->>API: GET page bodies: storage, export_view (v1 or v2)
     API-->>Conf: PageResult { export_html, storage_html }
     CLI->>Conf: list_attachments(id) + build_attachment_maps
-    Conf->>API: GET /content/{id}/child/attachment (paginated)
+    Conf->>API: GET page attachments (v1, or v2 paginated)
     API-->>Conf: AttachmentMaps
     CLI->>Draw: resolve_drawio_diagrams
     Draw->>API: GET draw.io PNG/XML attachments
@@ -298,7 +299,10 @@ There is no database, cache, or message queue.
 
 ## 6. External Integrations / APIs
 
-- **Confluence REST API v1** — read-only access to pages and attachments: `GET /rest/api/content/{id}?expand=body.storage,body.export_view`, `GET /rest/api/content/{id}/child/attachment` (paginated), `GET /rest/api/content/search?cql=...` (for title-based URL resolution), and binary downloads under `/download/attachments/{pageId}/...`.
+- **Confluence REST API** — read-only access to pages and attachments (see `v1_or_v2` in §3.2 for how the version is chosen):
+    - **v2 (Cloud):** `GET /api/v2/pages/{id}?body-format=...` and `GET /api/v2/pages/{id}/attachments` (paginated), or the same under `/api/v2/blogposts/{id}`; `GET /api/v2/spaces?keys=...` and `GET /api/v2/pages?space-id=...&title=...` for title-based URL resolution.
+    - **v1 (Data Center):** `GET /rest/api/content/{id}?expand=body.storage,body.export_view`, `GET /rest/api/content/{id}/child/attachment`, and `GET /rest/api/content?spaceKey=...&title=...` for title-based URL resolution.
+    - **Binary downloads:** the attachment's own download link, or `/download/attachments/{pageId}/...`.
 - **Confluence shortened links** — `GET /x/<key>` and the `tinyurl.action` hop it redirects through, fetched with redirect-following disabled to read `Location` at each hop (see §3.2).
 - **Authentication:** HTTP `Authorization: Bearer <token>` using a Personal Access Token.
 

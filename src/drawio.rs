@@ -1,6 +1,6 @@
 //! Draw.io diagram extraction, embedding, and rewriting.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,8 +13,8 @@ use url::Url;
 
 use crate::confluence::{Attachment, attachment_download_url};
 use crate::utils::{
-    binary_auth_headers, escape_html, extract_macro_blocks, extract_macro_param, resolve_url,
-    sanitize_file_name, to_markdown_asset_path,
+    binary_auth_headers, escape_html, extract_macro_blocks, extract_macro_param,
+    parse_attachment_url, resolve_url, sanitize_file_name, to_markdown_asset_path,
 };
 
 // ── Public types ───────────────────────────────────────────────────
@@ -99,7 +99,7 @@ pub fn replace_drawio_img_srcs(html: &str, local_image_paths: &[String]) -> Stri
     }
     static RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(
-            r#"(?is)(<img\b[^>]*\bclass="drawio-diagram-image"[^>]*\bsrc=)(["'])([^"']*)(["'])([^>]*>)"#,
+            r#"(?is)(<img\b[^>]*\bclass="drawio-diagram-image"[^>]*\ssrc=)(["'])([^"']*)(["'])([^>]*>)"#,
         )
         .unwrap()
     });
@@ -117,6 +117,31 @@ pub fn replace_drawio_img_srcs(html: &str, local_image_paths: &[String]) -> Stri
             return caps[0].to_owned();
         }
         format!("{prefix}{q_open}{local}{q_close}{suffix}")
+    })
+    .into_owned()
+}
+
+/// Points images of a draw.io preview attachment at the saved `.drawio.png`.
+///
+/// Confluence Cloud renders draw.io macros as ordinary attachment images,
+/// without the `drawio-diagram-image` class, so they are recognized by the
+/// owning page ID and file name in `local_by_attachment`.
+fn replace_drawio_attachment_srcs(
+    html: &str,
+    base_url: &str,
+    local_by_attachment: &HashMap<(String, String), String>,
+) -> String {
+    static RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?is)(<img\b[^>]*\ssrc=")([^"]*)""#).unwrap());
+    RE.replace_all(html, |caps: &regex::Captures<'_>| {
+        let local = Url::parse(&resolve_url(&caps[2], base_url))
+            .ok()
+            .and_then(|url| parse_attachment_url(&url))
+            .and_then(|attachment| local_by_attachment.get(&attachment));
+        match local {
+            Some(local) => format!("{}{local}\"", &caps[1]),
+            None => caps[0].to_owned(),
+        }
     })
     .into_owned()
 }
@@ -446,7 +471,7 @@ fn extract_rendered_drawio_sources(html: &str, base_url: &str) -> Vec<DrawioAsse
     static CLASS_RE: Lazy<Regex> =
         Lazy::new(|| Regex::new(r#"(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
     static SRC_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r#"(?is)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+        Lazy::new(|| Regex::new(r#"(?is)\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
 
     IMG_RE
         .find_iter(html)
@@ -475,27 +500,7 @@ fn extract_rendered_drawio_sources(html: &str, base_url: &str) -> Vec<DrawioAsse
 
 fn source_from_rendered_drawio_src(src: &str, base_url: &str) -> Option<DrawioAssetSource> {
     let absolute = resolve_url(src, base_url);
-    let url = Url::parse(&absolute).ok()?;
-    let segments: Vec<String> = url
-        .path_segments()?
-        .map(|segment| {
-            percent_encoding::percent_decode_str(segment)
-                .decode_utf8_lossy()
-                .into_owned()
-        })
-        .collect();
-
-    let mut page_id = None;
-    let mut png_title = None;
-    for window in segments.windows(4) {
-        if window[0] == "download" && window[1] == "attachments" {
-            page_id = Some(window[2].clone());
-            png_title = Some(window[3].clone());
-            break;
-        }
-    }
-    let page_id = page_id?;
-    let png_title = png_title?;
+    let (page_id, png_title) = parse_attachment_url(&Url::parse(&absolute).ok()?)?;
     if !png_title.to_ascii_lowercase().ends_with(".png") {
         return None;
     }
@@ -748,6 +753,7 @@ pub async fn resolve_drawio_diagrams(
     let sources = order_drawio_sources(rendered_sources, storage_sources);
     let mut xml_cache = std::collections::HashMap::new();
     let mut local_paths: Vec<String> = Vec::new();
+    let mut local_by_attachment = HashMap::new();
     let mut dump_used_names: HashSet<String> = HashSet::new();
 
     for source in sources {
@@ -760,7 +766,10 @@ pub async fn resolve_drawio_diagrams(
         )
         .await
         {
-            Ok(local_path) => local_paths.push(local_path),
+            Ok(local_path) => {
+                local_by_attachment.insert((source.page_id, source.png_title), local_path.clone());
+                local_paths.push(local_path);
+            }
             Err(_) => warn!(
                 "Failed to fetch draw.io preview attachment: {}",
                 source.png_title
@@ -771,6 +780,7 @@ pub async fn resolve_drawio_diagrams(
     let mut rewritten =
         replace_drawio_script_blocks_with_imgs(Some(opts.export_html), &local_paths);
     rewritten = replace_drawio_img_srcs(&rewritten, &local_paths);
+    rewritten = replace_drawio_attachment_srcs(&rewritten, opts.base_url, &local_by_attachment);
     Ok(RewrittenHtml(rewritten))
 }
 
@@ -913,6 +923,38 @@ mod tests {
         let result = replace_drawio_img_srcs(html, &["assets%2Fdrawio.drawio.png".to_owned()]);
         assert!(result.contains(r#"src="assets%2Fother.png""#));
         assert!(result.contains(r#"src="assets%2Fdrawio.drawio.png""#));
+    }
+
+    #[test]
+    fn replace_drawio_img_srcs_ignores_attributes_that_end_in_src() {
+        let html = r#"<img class="drawio-diagram-image" src="/a.png" data-image-src="/a.png" />"#;
+        let result = replace_drawio_img_srcs(html, &["assets%2Fa.drawio.png".to_owned()]);
+        assert_eq!(
+            result,
+            r#"<img class="drawio-diagram-image" src="assets%2Fa.drawio.png" data-image-src="/a.png" />"#
+        );
+    }
+
+    #[test]
+    fn replace_drawio_attachment_srcs_matches_page_and_file_name() {
+        let base_url = "https://instance.atlassian.net/wiki";
+        let key = ("123".to_owned(), "My Flow.png".to_owned());
+        let local = HashMap::from([(key, "assets%2FMy_Flow.drawio.png".to_owned())]);
+        let image = |page: &str, name: &str| {
+            format!(
+                r#"<img class="confluence-embedded-image" src="/wiki/download/attachments/{page}/{name}?api=v2" data-image-src="x">"#
+            )
+        };
+        assert_eq!(
+            replace_drawio_attachment_srcs(&image("123", "My%20Flow.png"), base_url, &local),
+            r#"<img class="confluence-embedded-image" src="assets%2FMy_Flow.drawio.png" data-image-src="x">"#
+        );
+        for other in [image("999", "My%20Flow.png"), image("123", "Other.png")] {
+            assert_eq!(
+                replace_drawio_attachment_srcs(&other, base_url, &local),
+                other
+            );
+        }
     }
 
     #[test]

@@ -144,6 +144,21 @@ pub fn resolve_url(src: &str, base_url: &str) -> String {
     }
 }
 
+/// Splits an attachment URL (`/download/attachments/{pageId}/{fileName}`, or its
+/// `thumbnails` variant) into the owning page ID and the decoded file name.
+pub fn parse_attachment_url(url: &Url) -> Option<(String, String)> {
+    let segments: Vec<&str> = url.path_segments()?.collect();
+    let parts = segments.windows(4).find(|parts| {
+        parts[0] == "download" && (parts[1] == "attachments" || parts[1] == "thumbnails")
+    })?;
+    let decode = |s: &str| {
+        percent_encoding::percent_decode_str(s)
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    Some((decode(parts[2]), decode(parts[3])))
+}
+
 /// Map a `Content-Type` header to a file extension (or empty string).
 pub fn ext_from_content_type(content_type: &str) -> &'static str {
     let primary = content_type
@@ -787,6 +802,22 @@ use once_cell as _;
 mod tests {
     use super::*;
     use reqwest::header::ACCEPT;
+
+    #[test]
+    fn parse_attachment_url_reads_page_id_and_file_name() {
+        let parse = |url: &str| parse_attachment_url(&Url::parse(url).unwrap());
+        let expected = Some(("123".to_owned(), "My pic (1).png".to_owned()));
+        let base_url = "https://confluence.example.com";
+        for path in ["wiki/download/attachments", "download/thumbnails"] {
+            let url = format!("{base_url}/{path}/123/My%20pic%20(1).png?api=v2");
+            assert_eq!(parse(&url), expected, "{url}");
+        }
+        assert_eq!(parse("https://confluence.example.com/images/a.png"), None);
+        assert_eq!(
+            parse("https://confluence.example.com/download/attachments/123"),
+            None
+        );
+    }
 
     #[test]
     fn sanitize_file_name_removes_forbidden_chars() {

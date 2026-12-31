@@ -213,4 +213,4 @@ Shortened links redirect through an intermediate `tinyurl.action?urlIdentifier=.
 | HTML parsing | [`htmd`](https://crates.io/crates/htmd) + [`markup5ever_rcdom`](https://crates.io/crates/markup5ever_rcdom) |
 | HTTP client  | [`reqwest`](https://crates.io/crates/reqwest) with `rustls` (bundled Mozilla WebPKI roots + OS certificate store) |
 | CLI parsing  | [`clap`](https://crates.io/crates/clap) (derive macros)                                                     |
-| API          | [Confluence REST API v1](https://developer.atlassian.com/cloud/confluence/rest/v1/intro/#about)             |
+| API          | Confluence REST API [v2](https://developer.atlassian.com/cloud/confluence/rest/v2/intro/#about) (Cloud) and v1 (Data Center) |

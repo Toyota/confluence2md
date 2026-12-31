@@ -299,6 +299,8 @@ async fn run() -> Result<()> {
         &client,
         &html,
         DownloadImagesOptions {
+            page_id: &page_id,
+            attachments_by_title: &maps.by_title,
             base_url: &base_url,
             personal_access_token: &token,
             assets_abs_dir: &assets_info.assets_abs_dir,
