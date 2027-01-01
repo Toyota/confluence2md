@@ -377,6 +377,8 @@ struct AttachmentRaw {
     #[serde(default, rename = "mediaType")]
     media_type: Option<String>,
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     metadata: Option<Value>,
     #[serde(default)]
     extensions: Option<Value>,
@@ -482,7 +484,10 @@ pub async fn list_attachments(
             .as_ref()
             .and_then(|l| l.get("download"))
             .and_then(|v| v.as_str())
-            .map(str::to_owned);
+            .map(|path| match parsed.status.as_deref() {
+                Some("archived") => with_archived_status(path),
+                _ => path.to_owned(),
+            });
         let webui_path = parsed
             .links
             .as_ref()
@@ -498,6 +503,13 @@ pub async fn list_attachments(
         });
     }
     Ok(out)
+}
+
+/// Confluence Cloud answers 404 for attachments of archived pages unless the
+/// download request asks for archived content.
+fn with_archived_status(path: &str) -> String {
+    let separator = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{separator}status=archived")
 }
 
 pub fn attachment_download_url(base_url: &str, page_id: &str, attachment: &Attachment) -> String {
@@ -1584,6 +1596,33 @@ mod tests {
         assert_eq!(
             attachment_download_url(&base_url, "123", &attachments[0]),
             format!("{base_url}/rest/api/a/download")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_attachments_asks_for_archived_content_on_archived_pages() {
+        let server = MockServer::start().await;
+        let body = r#"{"results":[
+            {"id":"att1","title":"a.png","status":"archived","_links":{"download":"/rest/api/a/download"}},
+            {"id":"att2","title":"b.png","status":"archived","_links":{"download":"/rest/api/b/download?version=2"}},
+            {"id":"att3","title":"c.png","status":"current","_links":{"download":"/rest/api/c/download"}}
+        ]}"#;
+        mock_get(&server, "/rest/api/content/123/child/attachment", &[], body).await;
+
+        let attachments = list_attachments(&Client::new(), "123", &server.uri(), "token")
+            .await
+            .unwrap();
+        let paths: Vec<_> = attachments
+            .iter()
+            .map(|a| a.download_path.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/rest/api/a/download?status=archived",
+                "/rest/api/b/download?version=2&status=archived",
+                "/rest/api/c/download"
+            ]
         );
     }
 
