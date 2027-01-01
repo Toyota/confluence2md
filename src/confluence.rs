@@ -1,6 +1,7 @@
 //! Confluence REST API client and page-ID resolver.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,7 +19,8 @@ use url::Url;
 
 use crate::utils::{
     HeaderHints, URI_COMPONENT, binary_auth_headers, decode_html_attribute, ensure_dir,
-    get_file_name_from_url_or_headers, resolve_url, same_host_and_port, to_markdown_asset_path,
+    get_file_name_from_url_or_headers, parse_attachment_url, resolve_url, same_host_and_port,
+    to_markdown_asset_path,
 };
 
 const USER_AGENT: &str = concat!("confluence2md/", env!("CARGO_PKG_VERSION"));
@@ -151,6 +153,19 @@ fn base64_encode(input: &[u8]) -> String {
 
 // ── HTTP helpers ───────────────────────────────────────────────────
 
+/// Non-success response from the Confluence REST API.
+#[derive(Debug, thiserror::Error)]
+#[error("Confluence API error: {status} {reason}\n{body}")]
+struct ApiError {
+    status: u16,
+    reason: &'static str,
+    body: String,
+}
+
+fn api_status(err: &anyhow::Error) -> Option<u16> {
+    err.downcast_ref::<ApiError>().map(|e| e.status)
+}
+
 fn auth_headers(auth_value: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -176,12 +191,12 @@ async fn fetch_json_text(client: &Client, url: &str, token: &str) -> Result<Stri
     let status = response.status();
     let text = response.text().await.context("read body")?;
     if !status.is_success() {
-        bail!(
-            "Confluence API error: {} {}\n{}",
-            status.as_u16(),
-            status.canonical_reason().unwrap_or(""),
-            text
-        );
+        return Err(ApiError {
+            status: status.as_u16(),
+            reason: status.canonical_reason().unwrap_or(""),
+            body: text,
+        }
+        .into());
     }
     debug!(
         "Downloaded JSON: length: {}, starts with: {}",
@@ -193,6 +208,59 @@ async fn fetch_json_text(client: &Client, url: &str, token: &str) -> Result<Stri
 
 fn parse_json_text(text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(|_| anyhow!("Failed to parse JSON response:\n{text}"))
+}
+
+// ── REST API version ───────────────────────────────────────────────
+
+/// Whether `base_url` is a Confluence Cloud site on its standard domain.
+fn is_cloud_site(base_url: &str) -> bool {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.ends_with(".atlassian.net")))
+        .unwrap_or(false)
+}
+
+/// Picks the REST API version for a request.
+///
+/// Atlassian removed the v1 content endpoints from Confluence Cloud, while
+/// Data Center only offers v1. Cloud sites on a custom domain cannot be told
+/// apart by host name, so a `410 Gone` from v1 also switches to v2.
+async fn v1_or_v2<T>(
+    base_url: &str,
+    v1: impl Future<Output = Result<T>>,
+    v2: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    if is_cloud_site(base_url) {
+        return v2.await;
+    }
+    match v1.await {
+        Err(err) if api_status(&err) == Some(410) => {
+            debug!("REST API v1 endpoint is gone, using v2");
+            v2.await
+        }
+        result => result,
+    }
+}
+
+/// `GET /api/v2/{pages|blogposts}/{id}{suffix}`.
+///
+/// v2 has separate endpoints per content type and an ID does not reveal its
+/// type, so blog posts are tried when no page has the ID.
+async fn fetch_content_v2(
+    client: &Client,
+    content_id: &str,
+    suffix: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<Value> {
+    let id = encode_path_segment(content_id);
+    let url = |kind: &str| format!("{base_url}/api/v2/{kind}/{id}{suffix}");
+    match fetch_json(client, &url("pages"), token).await {
+        Err(err) if api_status(&err) == Some(404) => {
+            fetch_json(client, &url("blogposts"), token).await
+        }
+        result => result,
+    }
 }
 
 // ── Page fetching ──────────────────────────────────────────────────
@@ -207,18 +275,53 @@ fn encode_path_segment(s: &str) -> String {
     utf8_percent_encode(s, PATH_SEGMENT).to_string()
 }
 
+/// v1 returns both body formats in one response, which is kept verbatim.
+async fn fetch_page_json_v1(
+    client: &Client,
+    page_id: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<String> {
+    let url = format!(
+        "{base}/rest/api/content/{id}?expand=body.storage,body.export_view",
+        base = base_url,
+        id = encode_path_segment(page_id),
+    );
+    fetch_json_text(client, &url, token).await
+}
+
+/// v2 returns one body format per request; the storage body is merged into the
+/// export view response so that both versions yield the same shape.
+async fn fetch_page_json_v2(
+    client: &Client,
+    page_id: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<String> {
+    let mut data =
+        fetch_content_v2(client, page_id, "?body-format=export_view", base_url, token).await?;
+    let storage =
+        fetch_content_v2(client, page_id, "?body-format=storage", base_url, token).await?;
+    if let Some(body) = data.get_mut("body").and_then(Value::as_object_mut)
+        && let Some(value) = storage.get("body").and_then(|b| b.get("storage"))
+    {
+        body.insert("storage".to_owned(), value.clone());
+    }
+    Ok(data.to_string())
+}
+
 pub async fn fetch_confluence_page(
     client: &Client,
     page_id: &str,
     base_url: &str,
     token: &str,
 ) -> Result<PageResult> {
-    let url = format!(
-        "{base}/rest/api/content/{id}?expand=body.storage,body.export_view",
-        base = base_url,
-        id = encode_path_segment(page_id),
-    );
-    let content_json = fetch_json_text(client, &url, token).await?;
+    let content_json = v1_or_v2(
+        base_url,
+        fetch_page_json_v1(client, page_id, base_url, token),
+        fetch_page_json_v2(client, page_id, base_url, token),
+    )
+    .await?;
     let data = parse_json_text(&content_json)?;
     let title = data
         .get("title")
@@ -270,6 +373,11 @@ pub async fn fetch_confluence_page(
 struct AttachmentRaw {
     id: String,
     title: String,
+    /// Top-level in v2; v1 nests it in `metadata` or `extensions`.
+    #[serde(default, rename = "mediaType")]
+    media_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     metadata: Option<Value>,
     #[serde(default)]
@@ -278,23 +386,74 @@ struct AttachmentRaw {
     links: Option<Value>,
 }
 
+fn take_results(mut data: Value) -> Vec<Value> {
+    match data.get_mut("results").map(Value::take) {
+        Some(Value::Array(results)) => results,
+        _ => Vec::new(),
+    }
+}
+
+async fn fetch_attachments_v1(
+    client: &Client,
+    page_id: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<Vec<Value>> {
+    let url = format!(
+        "{base}/rest/api/content/{id}/child/attachment?limit=1000",
+        base = base_url,
+        id = encode_path_segment(page_id),
+    );
+    Ok(take_results(fetch_json(client, &url, token).await?))
+}
+
+async fn fetch_attachments_v2(
+    client: &Client,
+    page_id: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<Vec<Value>> {
+    let mut data =
+        fetch_content_v2(client, page_id, "/attachments?limit=250", base_url, token).await?;
+    let mut results = Vec::new();
+    loop {
+        let next = data
+            .get("_links")
+            .and_then(|l| l.get("next"))
+            .and_then(|v| v.as_str())
+            .map(|next| next_page_url(base_url, next))
+            .transpose()?;
+        results.extend(take_results(data));
+        match next {
+            Some(url) => data = fetch_json(client, &url, token).await?,
+            None => return Ok(results),
+        }
+    }
+}
+
+/// Resolves a v2 `_links.next` value, which is relative to the site root. The
+/// request carries credentials, so it must stay on the same origin.
+fn next_page_url(base_url: &str, next: &str) -> Result<String> {
+    let base = Url::parse(base_url).context("invalid base URL")?;
+    let url = base.join(next).context("invalid next page link")?;
+    if url.scheme() != base.scheme() || !same_host_and_port(&base, &url) {
+        bail!("Refusing to follow next page link to a different origin: {url}");
+    }
+    Ok(url.to_string())
+}
+
 pub async fn list_attachments(
     client: &Client,
     page_id: &str,
     base_url: &str,
     token: &str,
 ) -> Result<Vec<Attachment>> {
-    let url = format!(
-        "{base}/rest/api/content/{id}/child/attachment?limit=1000",
-        base = base_url,
-        id = encode_path_segment(page_id),
-    );
-    let data = fetch_json(client, &url, token).await?;
-    let results = data
-        .get("results")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let results = v1_or_v2(
+        base_url,
+        fetch_attachments_v1(client, page_id, base_url, token),
+        fetch_attachments_v2(client, page_id, base_url, token),
+    )
+    .await?;
 
     let mut out = Vec::with_capacity(results.len());
     for raw in results {
@@ -303,10 +462,15 @@ pub async fn list_attachments(
             Err(_) => continue,
         };
         let media_type = parsed
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("mediaType"))
-            .and_then(|v| v.as_str())
+            .media_type
+            .as_deref()
+            .or_else(|| {
+                parsed
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("mediaType"))
+                    .and_then(|v| v.as_str())
+            })
             .or_else(|| {
                 parsed
                     .extensions
@@ -320,7 +484,10 @@ pub async fn list_attachments(
             .as_ref()
             .and_then(|l| l.get("download"))
             .and_then(|v| v.as_str())
-            .map(str::to_owned);
+            .map(|path| match parsed.status.as_deref() {
+                Some("archived") => with_archived_status(path),
+                _ => path.to_owned(),
+            });
         let webui_path = parsed
             .links
             .as_ref()
@@ -336,6 +503,13 @@ pub async fn list_attachments(
         });
     }
     Ok(out)
+}
+
+/// Confluence Cloud answers 404 for attachments of archived pages unless the
+/// download request asks for archived content.
+fn with_archived_status(path: &str) -> String {
+    let separator = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{separator}status=archived")
 }
 
 pub fn attachment_download_url(base_url: &str, page_id: &str, attachment: &Attachment) -> String {
@@ -462,6 +636,8 @@ pub async fn download_attachment_to_asset(
 // ── Image rewriting ────────────────────────────────────────────────
 
 pub struct DownloadImagesOptions<'a> {
+    pub page_id: &'a str,
+    pub attachments_by_title: &'a HashMap<String, Attachment>,
     pub base_url: &'a str,
     pub personal_access_token: &'a str,
     pub assets_abs_dir: &'a Path,
@@ -469,13 +645,73 @@ pub struct DownloadImagesOptions<'a> {
     pub used_names: &'a mut HashSet<String>,
 }
 
+/// Finds the REST API download link for an image that is a page attachment.
+///
+/// Confluence Cloud does not accept API tokens on the `/download/attachments/`
+/// URLs used in page HTML, only on the link listed with the attachment. Images
+/// from included content belong to other pages, whose attachments are listed on
+/// first use and kept in `other_pages`.
+async fn attachment_api_url(
+    client: &Client,
+    image_url: &str,
+    opts: &DownloadImagesOptions<'_>,
+    other_pages: &mut HashMap<String, HashMap<String, Attachment>>,
+) -> Option<String> {
+    let url = Url::parse(image_url).ok()?;
+    if !same_host_and_port(&Url::parse(opts.base_url).ok()?, &url) {
+        return None;
+    }
+    let (page_id, file_name) = parse_attachment_url(&url)?;
+    let by_title = if page_id == opts.page_id {
+        opts.attachments_by_title
+    } else {
+        if !other_pages.contains_key(&page_id) {
+            let token = opts.personal_access_token;
+            let attachments = list_attachments(client, &page_id, opts.base_url, token)
+                .await
+                .unwrap_or_else(|err| {
+                    debug!("Failed to list attachments of page {page_id}: {err}");
+                    Vec::new()
+                });
+            let by_title = build_attachment_maps(&attachments).by_title;
+            other_pages.insert(page_id.clone(), by_title);
+        }
+        &other_pages[&page_id]
+    };
+    let attachment = by_title.get(&file_name)?;
+    attachment.download_path.as_ref()?;
+    Some(attachment_download_url(opts.base_url, &page_id, attachment))
+}
+
+async fn download_image(
+    client: &Client,
+    url: &str,
+    fallback_base_name: &str,
+    opts: &mut DownloadImagesOptions<'_>,
+) -> Result<String> {
+    download_binary_to_asset(
+        client,
+        DownloadBinaryOptions {
+            url,
+            base_url: opts.base_url,
+            token: opts.personal_access_token,
+            assets_abs_dir: opts.assets_abs_dir,
+            markdown_image_prefix: opts.markdown_image_prefix,
+            fallback_base_name,
+            used_names: opts.used_names,
+        },
+    )
+    .await
+}
+
 pub async fn download_images_and_rewrite_html(
     client: &Client,
     html: &str,
-    opts: DownloadImagesOptions<'_>,
+    mut opts: DownloadImagesOptions<'_>,
 ) -> Result<String> {
+    // `\ssrc` rather than `\bsrc`, which would also match `data-image-src`.
     static IMG_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r#"(?is)<img\b[^>]*\bsrc=(?:"([^"]*)"|'([^']*)')[^>]*>"#).unwrap());
+        Lazy::new(|| Regex::new(r#"(?is)<img\b[^>]*\ssrc=(?:"([^"]*)"|'([^']*)')[^>]*>"#).unwrap());
     static PLANTUML_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)/rest/plantuml/").unwrap());
 
     let matches: Vec<String> = IMG_RE
@@ -489,6 +725,8 @@ pub async fn download_images_and_rewrite_html(
 
     ensure_dir(opts.assets_abs_dir).await?;
     let mut src_to_local: HashMap<String, String> = HashMap::new();
+    let mut other_pages: HashMap<String, HashMap<String, Attachment>> = HashMap::new();
+    let is_cloud = is_cloud_site(opts.base_url);
 
     for (i, original_src) in matches.iter().enumerate() {
         if src_to_local.contains_key(original_src) {
@@ -502,19 +740,18 @@ pub async fn download_images_and_rewrite_html(
         }
         let absolute = resolve_url(original_src, opts.base_url);
         let fallback = format!("image_{}", i + 1);
-        let result = download_binary_to_asset(
-            client,
-            DownloadBinaryOptions {
-                url: &absolute,
-                base_url: opts.base_url,
-                token: opts.personal_access_token,
-                assets_abs_dir: opts.assets_abs_dir,
-                markdown_image_prefix: opts.markdown_image_prefix,
-                fallback_base_name: &fallback,
-                used_names: opts.used_names,
-            },
-        )
-        .await;
+        // Elsewhere the URL in the page works, and the API link is only a
+        // fallback for Cloud sites on a custom domain.
+        let mut result = Err(anyhow!("not downloaded"));
+        if !is_cloud {
+            result = download_image(client, &absolute, &fallback, &mut opts).await;
+        }
+        if result.is_err() {
+            let api_url = attachment_api_url(client, &absolute, &opts, &mut other_pages).await;
+            if let Some(url) = api_url.as_deref().or(is_cloud.then_some(&absolute)) {
+                result = download_image(client, url, &fallback, &mut opts).await;
+            }
+        }
         match result {
             Ok(local_path) => {
                 src_to_local.insert(original_src.clone(), local_path);
@@ -526,7 +763,7 @@ pub async fn download_images_and_rewrite_html(
     }
 
     static REPLACE_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r#"(?is)(<img\b[^>]*\bsrc=)(?:"([^"]*)"|'([^']*)')"#).unwrap());
+        Lazy::new(|| Regex::new(r#"(?is)(<img\b[^>]*\ssrc=)(?:"([^"]*)"|'([^']*)')"#).unwrap());
 
     let result = REPLACE_RE.replace_all(html, |caps: &regex::Captures<'_>| {
         let prefix = &caps[1];
@@ -564,6 +801,50 @@ fn encode_query_value(s: &str) -> String {
     utf8_percent_encode(s, QUERY_VAL).to_string()
 }
 
+async fn find_pages_v1(
+    client: &Client,
+    space_key: &str,
+    title: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<Vec<Value>> {
+    let url = format!(
+        "{base}/rest/api/content?spaceKey={space}&title={title}&type=page",
+        base = base_url,
+        space = encode_query_value(space_key),
+        title = encode_query_value(title),
+    );
+    Ok(take_results(fetch_json(client, &url, token).await?))
+}
+
+/// v2 filters pages by space ID rather than key, so the key is resolved first.
+async fn find_pages_v2(
+    client: &Client,
+    space_key: &str,
+    title: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<Vec<Value>> {
+    let url = format!(
+        "{base_url}/api/v2/spaces?keys={}",
+        encode_query_value(space_key)
+    );
+    let spaces = take_results(fetch_json(client, &url, token).await?);
+    let Some(space_id) = spaces
+        .first()
+        .and_then(|s| s.get("id"))
+        .and_then(|v| v.as_str())
+    else {
+        bail!("Space not found: \"{space_key}\"");
+    };
+    let url = format!(
+        "{base_url}/api/v2/pages?space-id={}&title={}",
+        encode_query_value(space_id),
+        encode_query_value(title),
+    );
+    Ok(take_results(fetch_json(client, &url, token).await?))
+}
+
 pub async fn lookup_page_id_by_space_and_title(
     client: &Client,
     space_key: &str,
@@ -571,18 +852,12 @@ pub async fn lookup_page_id_by_space_and_title(
     base_url: &str,
     token: &str,
 ) -> Result<String> {
-    let url = format!(
-        "{base}/rest/api/content?spaceKey={space}&title={title}&type=page",
-        base = base_url,
-        space = encode_query_value(space_key),
-        title = encode_query_value(title),
-    );
-    let data = fetch_json(client, &url, token).await?;
-    let results = data
-        .get("results")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let results = v1_or_v2(
+        base_url,
+        find_pages_v1(client, space_key, title, base_url, token),
+        find_pages_v2(client, space_key, title, base_url, token),
+    )
+    .await?;
     if results.is_empty() {
         bail!("Page not found for spaceKey=\"{space_key}\" title=\"{title}\"");
     }
@@ -778,7 +1053,7 @@ pub(crate) fn _decode_attribute(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::matchers::{header, method, path, path_regex, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -940,6 +1215,8 @@ mod tests {
             &client,
             &html,
             DownloadImagesOptions {
+                page_id: "123",
+                attachments_by_title: &HashMap::new(),
                 base_url: &server.uri(),
                 personal_access_token: "token",
                 assets_abs_dir: &assets_dir,
@@ -980,6 +1257,421 @@ mod tests {
         assert_eq!(page.content_json, body);
         assert_eq!(page.export_html, "<p>export</p>");
         assert_eq!(page.storage_html.as_deref(), Some("<p>storage</p>"));
+    }
+
+    // ── REST API v1 / v2 selection ───────────────────────────────────────────
+
+    /// Mounts a JSON response for `GET api_path`, optionally matching a query.
+    async fn mock_get(server: &MockServer, api_path: &str, query: &[(&str, &str)], body: &str) {
+        let mut mock = Mock::given(method("GET")).and(path(api_path));
+        for (key, value) in query {
+            mock = mock.and(query_param(*key, *value));
+        }
+        mock.respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Answers every v1 content request the way Confluence Cloud does now.
+    async fn mock_v1_gone(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path_regex("^(/wiki)?/rest/api/content"))
+            .respond_with(ResponseTemplate::new(410).set_body_string("removed"))
+            .mount(server)
+            .await;
+    }
+
+    /// Runs the image step in a fresh directory; returns the HTML and saved files.
+    async fn rewrite_images(
+        client: &Client,
+        html: &str,
+        base_url: &str,
+        attachments: &[Attachment],
+    ) -> (String, Vec<String>) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("confluence2md_img_{}_{n}", std::process::id()));
+        let result = download_images_and_rewrite_html(
+            client,
+            html,
+            DownloadImagesOptions {
+                page_id: "123",
+                attachments_by_title: &build_attachment_maps(attachments).by_title,
+                base_url,
+                personal_access_token: "token",
+                assets_abs_dir: &dir,
+                markdown_image_prefix: "assets",
+                used_names: &mut HashSet::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (result, files)
+    }
+
+    fn attachment(title: &str, download_path: &str) -> Attachment {
+        Attachment {
+            id: format!("att-{title}"),
+            title: title.to_owned(),
+            media_type: None,
+            download_path: Some(download_path.to_owned()),
+            webui_path: None,
+        }
+    }
+
+    /// Serves `bytes` the way the attachment download endpoint does.
+    async fn mock_file(server: &MockServer, api_path: &str, file_name: &str) {
+        let disposition = format!("attachment; filename=\"{file_name}\"");
+        Mock::given(method("GET"))
+            .and(path(api_path))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Disposition", disposition.as_str())
+                    .set_body_bytes(b"\x89PNG\r\n\x1a\n"),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn cloud_images_use_the_attachment_api_link() {
+        // Only the API links are served: page URLs would answer 404.
+        let server = MockServer::start().await;
+        mock_file(&server, "/wiki/rest/api/own/download", "my pic.png").await;
+        mock_file(&server, "/wiki/rest/api/other/download", "b.png").await;
+        let other = r#"{"results":[{"id":"a2","title":"b.png","_links":{"download":"/rest/api/other/download"}}]}"#;
+        mock_get(&server, "/wiki/api/v2/pages/456/attachments", &[], other).await;
+
+        let address = *server.address();
+        let client = Client::builder()
+            .resolve("instance.atlassian.net", address)
+            .build()
+            .unwrap();
+        let base_url = format!("http://instance.atlassian.net:{}/wiki", address.port());
+        let html = format!(
+            r#"<img src="{base_url}/download/attachments/123/my%20pic.png?api=v2"><img src="/wiki/download/thumbnails/456/b.png?width=9&amp;api=v2"><img src="/wiki/download/attachments/456/gone.png">"#
+        );
+        let own = [attachment("my pic.png", "/rest/api/own/download")];
+        let (result, files) = rewrite_images(&client, &html, &base_url, &own).await;
+
+        assert_eq!(
+            result,
+            r#"<img src="assets%2Fmy_pic.png"><img src="assets%2Fb.png"><img src="/wiki/download/attachments/456/gone.png">"#
+        );
+        assert_eq!(files, ["b.png", "my_pic.png"]);
+        let listed = requested_paths(&server).await;
+        let count = listed.iter().filter(|p| p.ends_with("456/attachments"));
+        assert_eq!(count.count(), 1, "other pages are listed once: {listed:?}");
+    }
+
+    #[tokio::test]
+    async fn other_sites_use_the_page_url_and_fall_back_to_the_api_link() {
+        let server = MockServer::start().await;
+        mock_file(&server, "/download/attachments/123/a.png", "a.png").await;
+        mock_file(&server, "/rest/api/b/download", "b.png").await;
+        let own = [
+            attachment("a.png", "/rest/api/a/download"),
+            attachment("b.png", "/rest/api/b/download"),
+        ];
+        let html = r#"<img src="/download/attachments/123/a.png"><img src="/download/attachments/123/b.png">"#;
+        let (result, files) = rewrite_images(&Client::new(), html, &server.uri(), &own).await;
+
+        assert_eq!(
+            result,
+            r#"<img src="assets%2Fa.png"><img src="assets%2Fb.png">"#
+        );
+        assert_eq!(files, ["a.png", "b.png"]);
+        assert_eq!(
+            requested_paths(&server).await,
+            [
+                "/download/attachments/123/a.png",
+                "/download/attachments/123/b.png",
+                "/rest/api/b/download"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_links_are_not_used_for_images_on_other_hosts() {
+        let base_url = "https://instance.atlassian.net/wiki";
+        let by_title =
+            build_attachment_maps(&[attachment("a.png", "/rest/api/a/download")]).by_title;
+        let opts = DownloadImagesOptions {
+            page_id: "123",
+            attachments_by_title: &by_title,
+            base_url,
+            personal_access_token: "token",
+            assets_abs_dir: Path::new("unused"),
+            markdown_image_prefix: "assets",
+            used_names: &mut HashSet::new(),
+        };
+        let client = Client::new();
+        let mut other_pages = HashMap::new();
+        for (url, expected) in [
+            (
+                "https://instance.atlassian.net/wiki/download/attachments/123/a.png",
+                Some("https://instance.atlassian.net/wiki/rest/api/a/download".to_owned()),
+            ),
+            (
+                "https://other.example.com/wiki/download/attachments/123/a.png",
+                None,
+            ),
+            ("https://instance.atlassian.net/wiki/images/a.png", None),
+        ] {
+            let found = attachment_api_url(&client, url, &opts, &mut other_pages).await;
+            assert_eq!(found, expected, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn image_rewriting_ignores_attributes_that_end_in_src() {
+        let server = MockServer::start().await;
+        mock_file(&server, "/download/attachments/123/a.png", "a.png").await;
+        let html = r#"<img src="/download/attachments/123/a.png" data-image-src="/keep.png" loading="lazy">"#;
+        let (result, _) = rewrite_images(&Client::new(), html, &server.uri(), &[]).await;
+        assert_eq!(
+            result,
+            r#"<img src="assets%2Fa.png" data-image-src="/keep.png" loading="lazy">"#
+        );
+    }
+
+    async fn requested_paths(server: &MockServer) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap();
+        requests.iter().map(|r| r.url.path().to_owned()).collect()
+    }
+
+    #[test]
+    fn is_cloud_site_only_matches_atlassian_net_hosts() {
+        assert!(is_cloud_site("https://instance.atlassian.net/wiki"));
+        assert!(!is_cloud_site("https://confluence.example.com/wiki"));
+        assert!(!is_cloud_site("https://atlassian.net.example.com/wiki"));
+        assert!(!is_cloud_site("not a url"));
+    }
+
+    #[tokio::test]
+    async fn cloud_site_uses_v2_without_trying_v1() {
+        let server = MockServer::start().await;
+        let export = r#"{"title":"Cloud Page","body":{"export_view":{"value":"<p>e</p>"}},"_links":{"webui":"/spaces/DEMO/pages/123"}}"#;
+        let storage = r#"{"title":"Cloud Page","body":{"storage":{"value":"<p>s</p>"}}}"#;
+        let page_path = "/wiki/api/v2/pages/123";
+        mock_get(
+            &server,
+            page_path,
+            &[("body-format", "export_view")],
+            export,
+        )
+        .await;
+        mock_get(&server, page_path, &[("body-format", "storage")], storage).await;
+
+        // Point a Cloud host name at the mock server.
+        let address = *server.address();
+        let client = Client::builder()
+            .resolve("instance.atlassian.net", address)
+            .build()
+            .unwrap();
+        let base_url = format!("http://instance.atlassian.net:{}/wiki", address.port());
+        let page = fetch_confluence_page(&client, "123", &base_url, "token")
+            .await
+            .unwrap();
+
+        assert_eq!(page.title, "Cloud Page");
+        assert_eq!(page.export_html, "<p>e</p>");
+        assert_eq!(page.storage_html.as_deref(), Some("<p>s</p>"));
+        assert_eq!(
+            page.webui,
+            Some(format!("{base_url}/spaces/DEMO/pages/123"))
+        );
+        assert!(page.content_json.contains("<p>e</p>") && page.content_json.contains("<p>s</p>"));
+        assert_eq!(requested_paths(&server).await, [page_path, page_path]);
+    }
+
+    #[tokio::test]
+    async fn fetch_confluence_page_switches_to_v2_when_v1_is_gone() {
+        let server = MockServer::start().await;
+        mock_v1_gone(&server).await;
+        let export = r#"{"title":"T","body":{"export_view":{"value":"<p>e</p>"}}}"#;
+        let storage = r#"{"title":"T","body":{"storage":{"value":"<p>s</p>"}}}"#;
+        let page_path = "/api/v2/pages/123";
+        mock_get(
+            &server,
+            page_path,
+            &[("body-format", "export_view")],
+            export,
+        )
+        .await;
+        mock_get(&server, page_path, &[("body-format", "storage")], storage).await;
+
+        let page = fetch_confluence_page(&Client::new(), "123", &server.uri(), "token")
+            .await
+            .unwrap();
+        assert_eq!(page.export_html, "<p>e</p>");
+        assert_eq!(page.storage_html.as_deref(), Some("<p>s</p>"));
+    }
+
+    #[tokio::test]
+    async fn v2_falls_back_to_blog_posts() {
+        let server = MockServer::start().await;
+        mock_v1_gone(&server).await; // unmatched paths, such as /pages/9, answer 404
+        let post = r#"{"title":"News","body":{"export_view":{"value":"<p>n</p>"}}}"#;
+        mock_get(&server, "/api/v2/blogposts/9", &[], post).await;
+        let files = r#"{"results":[{"id":"att1","title":"a.png"}]}"#;
+        mock_get(&server, "/api/v2/blogposts/9/attachments", &[], files).await;
+
+        let client = Client::new();
+        let page = fetch_confluence_page(&client, "9", &server.uri(), "token")
+            .await
+            .unwrap();
+        assert_eq!(page.title, "News");
+        assert_eq!(page.storage_html, None);
+        let attachments = list_attachments(&client, "9", &server.uri(), "token")
+            .await
+            .unwrap();
+        assert_eq!(attachments[0].title, "a.png");
+    }
+
+    #[tokio::test]
+    async fn v1_errors_other_than_gone_are_reported_without_trying_v2() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("no access"))
+            .mount(&server)
+            .await;
+
+        let err = fetch_confluence_page(&Client::new(), "123", &server.uri(), "token")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Confluence API error: 403 Forbidden\nno access"
+        );
+        assert_eq!(requested_paths(&server).await, ["/rest/api/content/123"]);
+    }
+
+    #[tokio::test]
+    async fn list_attachments_reads_v1_response() {
+        let server = MockServer::start().await;
+        let body = r#"{"results":[
+            {"id":"att1","title":"a.png","metadata":{"mediaType":"image/png"},"_links":{"download":"/download/a.png","webui":"/a"}},
+            {"id":"att2","title":"b.bin","extensions":{"mediaType":"application/octet-stream"}}
+        ]}"#;
+        let api_path = "/rest/api/content/123/child/attachment";
+        mock_get(&server, api_path, &[("limit", "1000")], body).await;
+
+        let attachments = list_attachments(&Client::new(), "123", &server.uri(), "token")
+            .await
+            .unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].media_type.as_deref(), Some("image/png"));
+        let download = attachments[0].download_path.as_deref();
+        assert_eq!(download, Some("/download/a.png"));
+        let media_type = attachments[1].media_type.as_deref();
+        assert_eq!(media_type, Some("application/octet-stream"));
+    }
+
+    #[tokio::test]
+    async fn list_attachments_follows_v2_pages() {
+        let server = MockServer::start().await;
+        mock_v1_gone(&server).await;
+        let api_path = "/wiki/api/v2/pages/123/attachments";
+        let first = r#"{"results":[{"id":"att1","title":"a.png","mediaType":"image/png","_links":{"download":"/rest/api/a/download"}}],
+            "_links":{"next":"/wiki/api/v2/pages/123/attachments?limit=250&cursor=abc"}}"#;
+        let second = r#"{"results":[{"id":"att2","title":"b.drawio"}],"_links":{}}"#;
+        mock_get(&server, api_path, &[("cursor", "abc")], second).await;
+        mock_get(&server, api_path, &[("limit", "250")], first).await;
+
+        let base_url = format!("{}/wiki", server.uri());
+        let attachments = list_attachments(&Client::new(), "123", &base_url, "token")
+            .await
+            .unwrap();
+        let titles: Vec<_> = attachments.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(titles, ["a.png", "b.drawio"]);
+        assert_eq!(attachments[0].media_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            attachment_download_url(&base_url, "123", &attachments[0]),
+            format!("{base_url}/rest/api/a/download")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_attachments_asks_for_archived_content_on_archived_pages() {
+        let server = MockServer::start().await;
+        let body = r#"{"results":[
+            {"id":"att1","title":"a.png","status":"archived","_links":{"download":"/rest/api/a/download"}},
+            {"id":"att2","title":"b.png","status":"archived","_links":{"download":"/rest/api/b/download?version=2"}},
+            {"id":"att3","title":"c.png","status":"current","_links":{"download":"/rest/api/c/download"}}
+        ]}"#;
+        mock_get(&server, "/rest/api/content/123/child/attachment", &[], body).await;
+
+        let attachments = list_attachments(&Client::new(), "123", &server.uri(), "token")
+            .await
+            .unwrap();
+        let paths: Vec<_> = attachments
+            .iter()
+            .map(|a| a.download_path.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/rest/api/a/download?status=archived",
+                "/rest/api/b/download?version=2&status=archived",
+                "/rest/api/c/download"
+            ]
+        );
+    }
+
+    #[test]
+    fn next_page_url_stays_on_the_same_origin() {
+        let base_url = "https://instance.atlassian.net/wiki";
+        assert_eq!(
+            next_page_url(base_url, "/wiki/api/v2/pages/1/attachments?cursor=a").unwrap(),
+            "https://instance.atlassian.net/wiki/api/v2/pages/1/attachments?cursor=a"
+        );
+        for next in [
+            "https://evil.example.com/wiki/api/v2/pages",
+            "//evil.example.com/wiki/api/v2/pages",
+            "http://instance.atlassian.net/wiki/api/v2/pages",
+        ] {
+            let err = next_page_url(base_url, next).unwrap_err();
+            assert!(err.to_string().contains("different origin"), "{next}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_page_id_by_space_and_title_uses_v2_when_v1_is_gone() {
+        let server = MockServer::start().await;
+        mock_v1_gone(&server).await;
+        let spaces = r#"{"results":[{"id":"77","key":"DEMO"}]}"#;
+        mock_get(&server, "/api/v2/spaces", &[("keys", "DEMO")], spaces).await;
+        let query = [("space-id", "77"), ("title", "My Page")];
+        let pages = r#"{"results":[{"id":"555444"}]}"#;
+        mock_get(&server, "/api/v2/pages", &query, pages).await;
+
+        let client = Client::new();
+        let id =
+            lookup_page_id_by_space_and_title(&client, "DEMO", "My Page", &server.uri(), "token")
+                .await
+                .unwrap();
+        assert_eq!(id, "555444");
+    }
+
+    #[tokio::test]
+    async fn lookup_page_id_by_space_and_title_reports_unknown_space() {
+        let server = MockServer::start().await;
+        mock_v1_gone(&server).await;
+        mock_get(&server, "/api/v2/spaces", &[], r#"{"results":[]}"#).await;
+
+        let err =
+            lookup_page_id_by_space_and_title(&Client::new(), "NOPE", "T", &server.uri(), "token")
+                .await
+                .unwrap_err();
+        assert_eq!(err.to_string(), "Space not found: \"NOPE\"");
     }
 
     // Regression test for: is_local_markdown_asset fails when the markdown_image_prefix
